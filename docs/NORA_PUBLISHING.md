@@ -198,6 +198,18 @@ buildPackage {
 
 This project integrates with the following Nora-related skills from `~/projects/dotagents/skills/`:
 
+### erdfa-publish-tile Skill (NEW)
+
+The `erdfa-publish-tile` skill provides complete patterns for publishing and consuming eRDFa Publish packages through Nora. See:
+- `/home/mdupont/projects/dotagents/skills/erdfa-publish-tile/SKILL.md`
+
+Key features:
+- Publishing workflow (cargo package → cargo publish --registry nora)
+- Component type reference (Heading, Paragraph, Table, etc.)
+- CBOR/DA51 format documentation
+- Integration with nora-monitor-tile for health checks
+- Architecture blueprint cross-references
+
 ### crane Skill
 
 The `crane` skill provides patterns for building Rust packages with Nix. See:
