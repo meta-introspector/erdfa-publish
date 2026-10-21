@@ -19,7 +19,7 @@ cli = ["dep:clap"]
 wasm = []
 
 [dependencies]
-git2 = { version = "0.19", optional = true }
+git2 = { version = "0.21", optional = true }
 serde_bytes = "0.11"
 log = "0.4"
 dirs-next = { version = "2", optional = true }
