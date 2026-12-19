@@ -34,6 +34,11 @@ pub struct ZeroWidthText;
 pub struct RsHexComment;
 /// 6-layer bit-plane steganography on 512×512 RGB tiles (retro-sync compatible).
 pub struct BitPlane6;
+/// JPEG-robust carrier: 8×8 DCT + QIM on mid-frequency luma coefficients,
+/// Hamming(7,4) ECC, CRC-16 integrity, and keyed block permutation.
+/// Default 512×512 RGB tile, capacity ~1.1 KB. Unlike LSB/bit-plane
+/// carriers, survives mild JPEG/WebP recompression.
+pub struct DctQim;
 /// Hamming [7,4,3] error-correcting code — corrects 1-bit errors per 7-bit block.
 /// From the EC Zoo: automorphism group related to M₁₁ (smallest Mathieu).
 pub struct Hamming743;
@@ -242,6 +247,504 @@ impl StegoPlugin for BitPlane6 {
         if len > BP_TILE_CAP - 4 { return None; }
         let all = extract_bytes(4 + len);
         Some(all[4..4 + len].to_vec())
+    }
+}
+
+// ── DctQim: DCT + QIM + Hamming(7,4) + CRC-16 + keyed PRNG (JPEG-robust) ──
+//
+// Design from the March 2026 retro-sync pastebin:
+// - PNG-out, pixel-domain 8x8 DCT embedding in luma
+// - QIM on mid-frequency coefficients (1,2), (2,1), (2,2), (3,1)
+// - Hamming(7,4) ECC (1 byte → 2 codewords → 14 bits)
+// - CRC-16-CCITT integrity + magic/version/len header
+// - keyed XorShift64 block permutation
+// - explicit width/height required for decode
+//
+// Carrier layout: raw RGB (3 bytes/pixel) or RGBA (4 bytes/pixel) with
+// w,h multiples of 8. Capacity for 512×512: 4096 blocks × 4 bits =
+// 16384 bits → 1170 bytes total, ~1163 bytes payload.
+
+pub const DCT_QIM_W: usize = 512;
+pub const DCT_QIM_H: usize = 512;
+pub const DCT_QIM_QUALITY: u8 = 90;
+pub const DCT_QIM_KEY: u64 = 0xDA51_C0DE_2026_0317;
+
+const DCT_QIM_EMBED_POS: [(usize, usize); 4] = [(1, 2), (2, 1), (2, 2), (3, 1)];
+const DCT_QIM_MAGIC: [u8; 2] = *b"SG";
+const DCT_QIM_VERSION: u8 = 2;
+const DCT_QIM_HEADER_LEN: usize = 7;
+const DCT_QIM_CODE_BITS_PER_BYTE: usize = 14;
+
+fn dct_qim_crc16(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &b in data {
+        crc ^= (b as u16) << 8;
+        for _ in 0..8 {
+            crc = if (crc & 0x8000) != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn dct_qim_hamming74_encode_nibble(n: u8) -> [u8; 7] {
+    let d0 = (n >> 3) & 1;
+    let d1 = (n >> 2) & 1;
+    let d2 = (n >> 1) & 1;
+    let d3 = n & 1;
+    let p0 = d0 ^ d1 ^ d3;
+    let p1 = d0 ^ d2 ^ d3;
+    let p2 = d1 ^ d2 ^ d3;
+    [d0, d1, d2, d3, p0, p1, p2]
+}
+
+fn dct_qim_hamming74_decode_codeword(mut c: [u8; 7]) -> u8 {
+    let s0 = c[4] ^ c[0] ^ c[1] ^ c[3];
+    let s1 = c[5] ^ c[0] ^ c[2] ^ c[3];
+    let s2 = c[6] ^ c[1] ^ c[2] ^ c[3];
+    let syndrome = (s0 << 2) | (s1 << 1) | s2;
+    let flip_idx = match syndrome {
+        0b110 => Some(0),
+        0b101 => Some(1),
+        0b011 => Some(2),
+        0b111 => Some(3),
+        0b100 => Some(4),
+        0b010 => Some(5),
+        0b001 => Some(6),
+        _ => None,
+    };
+    if let Some(i) = flip_idx {
+        c[i] ^= 1;
+    }
+    (c[0] << 3) | (c[1] << 2) | (c[2] << 1) | c[3]
+}
+
+fn dct_qim_hamming_encode(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() * DCT_QIM_CODE_BITS_PER_BYTE);
+    for &b in data {
+        out.extend_from_slice(&dct_qim_hamming74_encode_nibble(b >> 4));
+        out.extend_from_slice(&dct_qim_hamming74_encode_nibble(b & 0x0F));
+    }
+    out
+}
+
+fn dct_qim_hamming_decode(bits: &[u8], num_bytes: usize) -> Option<Vec<u8>> {
+    let needed_bits = num_bytes * DCT_QIM_CODE_BITS_PER_BYTE;
+    if bits.len() < needed_bits {
+        return None;
+    }
+    let mut out = Vec::with_capacity(num_bytes);
+    for i in 0..num_bytes {
+        let base = i * DCT_QIM_CODE_BITS_PER_BYTE;
+        let mut hi_c = [0u8; 7];
+        let mut lo_c = [0u8; 7];
+        hi_c.copy_from_slice(&bits[base..base + 7]);
+        lo_c.copy_from_slice(&bits[base + 7..base + 14]);
+        let hi = dct_qim_hamming74_decode_codeword(hi_c);
+        let lo = dct_qim_hamming74_decode_codeword(lo_c);
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+#[derive(Clone)]
+struct DctQimRng {
+    state: u64,
+}
+
+impl DctQimRng {
+    fn new(seed: u64) -> Self {
+        Self { state: if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed } }
+    }
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+    fn gen_range(&mut self, upper: usize) -> usize {
+        if upper <= 1 {
+            0
+        } else {
+            (self.next_u64() as usize) % upper
+        }
+    }
+}
+
+fn dct_qim_block_order(num_blocks: usize, key: u64) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..num_blocks).collect();
+    let mut rng = DctQimRng::new(key);
+    for i in (1..idx.len()).rev() {
+        let j = rng.gen_range(i + 1);
+        idx.swap(i, j);
+    }
+    idx
+}
+
+fn dct8(x: &[f32; 8]) -> [f32; 8] {
+    let mut out = [0.0f32; 8];
+    for k in 0..8 {
+        let s = if k == 0 { 0.5_f32.sqrt() } else { 1.0 };
+        let mut sum = 0.0f32;
+        for n in 0..8 {
+            sum += x[n] * (core::f32::consts::PI * (2 * n + 1) as f32 * k as f32 / 16.0).cos();
+        }
+        out[k] = sum * s * 0.5;
+    }
+    out
+}
+
+fn idct8(x: &[f32; 8]) -> [f32; 8] {
+    let mut out = [0.0f32; 8];
+    for n in 0..8 {
+        let mut sum = 0.0f32;
+        for k in 0..8 {
+            let s = if k == 0 { 0.5_f32.sqrt() } else { 1.0 };
+            sum += s * x[k] * (core::f32::consts::PI * (2 * n + 1) as f32 * k as f32 / 16.0).cos();
+        }
+        out[n] = sum * 0.5;
+    }
+    out
+}
+
+fn dct2d(block: &[[f32; 8]; 8]) -> [[f32; 8]; 8] {
+    let mut tmp = [[0.0f32; 8]; 8];
+    for i in 0..8 {
+        tmp[i] = dct8(&block[i]);
+    }
+    let mut out = [[0.0f32; 8]; 8];
+    for j in 0..8 {
+        let col: [f32; 8] = core::array::from_fn(|i| tmp[i][j]);
+        let dc = dct8(&col);
+        for i in 0..8 {
+            out[i][j] = dc[i];
+        }
+    }
+    out
+}
+
+fn idct2d(block: &[[f32; 8]; 8]) -> [[f32; 8]; 8] {
+    let mut tmp = [[0.0f32; 8]; 8];
+    for i in 0..8 {
+        tmp[i] = idct8(&block[i]);
+    }
+    let mut out = [[0.0f32; 8]; 8];
+    for j in 0..8 {
+        let col: [f32; 8] = core::array::from_fn(|i| tmp[i][j]);
+        let dc = idct8(&col);
+        for i in 0..8 {
+            out[i][j] = dc[i];
+        }
+    }
+    out
+}
+
+#[inline]
+fn dct_qim_rgb_to_luma(r: u8, g: u8, b: u8) -> f32 {
+    0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32
+}
+
+fn dct_qim_extract_luma(carrier: &[u8], w: usize, h: usize, stride: usize) -> Vec<f32> {
+    let mut y = vec![0.0f32; w * h];
+    for i in 0..w * h {
+        let off = i * stride;
+        let r = carrier.get(off).copied().unwrap_or(255);
+        let g = carrier.get(off + 1).copied().unwrap_or(255);
+        let b = carrier.get(off + 2).copied().unwrap_or(255);
+        y[i] = dct_qim_rgb_to_luma(r, g, b);
+    }
+    y
+}
+
+fn dct_qim_apply_luma_back(carrier: &[u8], luma: &[f32], w: usize, h: usize, stride: usize) -> Vec<u8> {
+    let mut pixels = carrier.to_vec();
+    let need = w * h * stride;
+    if pixels.len() < need {
+        pixels.resize(need, 255);
+    }
+    for i in 0..w * h {
+        let off = i * stride;
+        let old_y = dct_qim_rgb_to_luma(pixels[off], pixels[off + 1], pixels[off + 2]);
+        let delta = luma[i] - old_y;
+        let g_raw = pixels[off + 1] as f32 + delta / 0.587;
+        let g_new = g_raw.round().clamp(0.0, 255.0);
+        let g_remainder_y = (g_raw - g_new) * 0.587;
+        pixels[off + 1] = g_new as u8;
+        if g_remainder_y.abs() > 0.25 {
+            let denom = 0.299 + 0.114;
+            let r_share_y = g_remainder_y * (0.299 / denom);
+            let b_share_y = g_remainder_y * (0.114 / denom);
+            let r_raw = pixels[off] as f32 + r_share_y / 0.299;
+            let b_raw = pixels[off + 2] as f32 + b_share_y / 0.114;
+            pixels[off] = r_raw.round().clamp(0.0, 255.0) as u8;
+            pixels[off + 2] = b_raw.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    pixels
+}
+
+fn dct_qim_jpeg_scale(quality: u8) -> f32 {
+    match quality {
+        0 => 5000.0,
+        1..=49 => 5000.0 / quality as f32,
+        50..=99 => (200 - 2 * quality as u16) as f32,
+        _ => 1.0,
+    }
+}
+
+fn dct_qim_adaptive_step(pos: (usize, usize), quality: u8) -> f32 {
+    let base = match pos {
+        (1, 2) | (2, 1) => 18.0,
+        (2, 2) => 22.0,
+        (3, 1) => 24.0,
+        _ => 20.0,
+    };
+    let q = dct_qim_jpeg_scale(quality);
+    (base * (q / 20.0).max(1.0)).clamp(12.0, 48.0)
+}
+
+fn dct_qim_embed(coeff: f32, bit: u8, step: f32) -> f32 {
+    let q = (coeff / step).round() as i32;
+    if ((q & 1) as u8) == bit {
+        return q as f32 * step;
+    }
+    let up = q + 1;
+    let dn = q - 1;
+    let up_ok = ((up & 1) as u8) == bit;
+    let dn_ok = ((dn & 1) as u8) == bit;
+    match (dn_ok, up_ok) {
+        (true, true) => {
+            let dv = (coeff - dn as f32 * step).abs();
+            let uv = (coeff - up as f32 * step).abs();
+            if dv <= uv { dn as f32 * step } else { up as f32 * step }
+        }
+        (true, false) => dn as f32 * step,
+        (false, true) => up as f32 * step,
+        (false, false) => q as f32 * step,
+    }
+}
+
+fn dct_qim_extract(coeff: f32, step: f32) -> u8 {
+    ((coeff / step).round() as i32 & 1) as u8
+}
+
+fn dct_qim_build_framed(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() > u16::MAX as usize {
+        return None;
+    }
+    let crc = dct_qim_crc16(data);
+    let len = data.len() as u16;
+    let mut out = Vec::with_capacity(DCT_QIM_HEADER_LEN + data.len());
+    out.extend_from_slice(&DCT_QIM_MAGIC);
+    out.push(DCT_QIM_VERSION);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(data);
+    Some(out)
+}
+
+fn dct_qim_parse_framed(full: &[u8]) -> Option<Vec<u8>> {
+    if full.len() < DCT_QIM_HEADER_LEN {
+        return None;
+    }
+    if full[0..2] != DCT_QIM_MAGIC || full[2] != DCT_QIM_VERSION {
+        return None;
+    }
+    let crc_stored = u16::from_be_bytes([full[3], full[4]]);
+    let len = u16::from_be_bytes([full[5], full[6]]) as usize;
+    if full.len() < DCT_QIM_HEADER_LEN + len {
+        return None;
+    }
+    let payload = &full[DCT_QIM_HEADER_LEN..DCT_QIM_HEADER_LEN + len];
+    if crc_stored != dct_qim_crc16(payload) {
+        return None;
+    }
+    Some(payload.to_vec())
+}
+
+/// Usable payload bytes (including 7-byte header) for a w×h carrier.
+pub fn dct_qim_capacity(width: u32, height: u32) -> usize {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 8 || h < 8 || w % 8 != 0 || h % 8 != 0 {
+        return 0;
+    }
+    let raw_bits = (w / 8) * (h / 8) * DCT_QIM_EMBED_POS.len();
+    raw_bits / DCT_QIM_CODE_BITS_PER_BYTE
+}
+
+fn dct_qim_check_dims(width: u32, height: u32, carrier_len: usize, stride: usize) -> Option<(usize, usize)> {
+    let w = width as usize;
+    let h = height as usize;
+    if w < 8 || h < 8 || w % 8 != 0 || h % 8 != 0 {
+        return None;
+    }
+    if carrier_len < w * h * stride {
+        return None;
+    }
+    Some((w, h))
+}
+
+fn dct_qim_encode_impl(
+    data: &[u8],
+    carrier: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    key: u64,
+    quality: u8,
+) -> Option<Vec<u8>> {
+    let (w, h) = dct_qim_check_dims(width, height, carrier.len(), stride)?;
+    let framed = dct_qim_build_framed(data)?;
+    let ecc_bits = dct_qim_hamming_encode(&framed);
+    let bx = w / 8;
+    let by = h / 8;
+    let num_blocks = bx * by;
+    if ecc_bits.len() > num_blocks * DCT_QIM_EMBED_POS.len() {
+        return None;
+    }
+    let order = dct_qim_block_order(num_blocks, key);
+    let mut luma = dct_qim_extract_luma(carrier, w, h, stride);
+    let mut bit_idx = 0usize;
+    for &block_idx in &order {
+        if bit_idx >= ecc_bits.len() {
+            break;
+        }
+        let by_i = block_idx / bx;
+        let bx_i = block_idx % bx;
+        let mut block = [[0.0f32; 8]; 8];
+        for r in 0..8 {
+            for c in 0..8 {
+                block[r][c] = luma[(by_i * 8 + r) * w + bx_i * 8 + c] - 128.0;
+            }
+        }
+        let mut dct = dct2d(&block);
+        for &pos in &DCT_QIM_EMBED_POS {
+            if bit_idx >= ecc_bits.len() {
+                break;
+            }
+            let step = dct_qim_adaptive_step(pos, quality);
+            dct[pos.0][pos.1] = dct_qim_embed(dct[pos.0][pos.1], ecc_bits[bit_idx], step);
+            bit_idx += 1;
+        }
+        let out = idct2d(&dct);
+        for r in 0..8 {
+            for c in 0..8 {
+                luma[(by_i * 8 + r) * w + bx_i * 8 + c] = (out[r][c] + 128.0).clamp(0.0, 255.0);
+            }
+        }
+    }
+    Some(dct_qim_apply_luma_back(carrier, &luma, w, h, stride))
+}
+
+fn dct_qim_decode_impl(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    stride: usize,
+    key: u64,
+    quality: u8,
+) -> Option<Vec<u8>> {
+    let (w, h) = dct_qim_check_dims(width, height, pixels.len(), stride)?;
+    let bx = w / 8;
+    let by = h / 8;
+    let num_blocks = bx * by;
+    let order = dct_qim_block_order(num_blocks, key);
+    let luma = dct_qim_extract_luma(pixels, w, h, stride);
+    let mut bits = Vec::with_capacity(num_blocks * DCT_QIM_EMBED_POS.len());
+    for &block_idx in &order {
+        let by_i = block_idx / bx;
+        let bx_i = block_idx % bx;
+        let mut block = [[0.0f32; 8]; 8];
+        for r in 0..8 {
+            for c in 0..8 {
+                block[r][c] = luma[(by_i * 8 + r) * w + bx_i * 8 + c] - 128.0;
+            }
+        }
+        let dct = dct2d(&block);
+        for &pos in &DCT_QIM_EMBED_POS {
+            let step = dct_qim_adaptive_step(pos, quality);
+            bits.push(dct_qim_extract(dct[pos.0][pos.1], step));
+        }
+    }
+    let header_bits = DCT_QIM_HEADER_LEN * DCT_QIM_CODE_BITS_PER_BYTE;
+    let header = dct_qim_hamming_decode(&bits[..header_bits.min(bits.len())], DCT_QIM_HEADER_LEN)?;
+    if header[0..2] != DCT_QIM_MAGIC || header[2] != DCT_QIM_VERSION {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([header[5], header[6]]) as usize;
+    let full_len = DCT_QIM_HEADER_LEN + payload_len;
+    let full_bits = full_len * DCT_QIM_CODE_BITS_PER_BYTE;
+    if bits.len() < full_bits {
+        return None;
+    }
+    let full = dct_qim_hamming_decode(&bits[..full_bits], full_len)?;
+    dct_qim_parse_framed(&full)
+}
+
+/// Embed into an RGB carrier (3 bytes/pixel). Returns the modified RGB bytes.
+pub fn dct_qim_encode_rgb(
+    data: &[u8], rgb: &[u8], width: u32, height: u32, key: u64, quality: u8,
+) -> Option<Vec<u8>> {
+    dct_qim_encode_impl(data, rgb, width, height, 3, key, quality)
+}
+
+/// Extract from an RGB carrier (3 bytes/pixel).
+pub fn dct_qim_decode_rgb(
+    rgb: &[u8], width: u32, height: u32, key: u64, quality: u8,
+) -> Option<Vec<u8>> {
+    dct_qim_decode_impl(rgb, width, height, 3, key, quality)
+}
+
+/// Embed into an RGBA carrier (4 bytes/pixel; alpha preserved).
+pub fn dct_qim_encode_rgba(
+    data: &[u8], rgba: &[u8], width: u32, height: u32, key: u64, quality: u8,
+) -> Option<Vec<u8>> {
+    dct_qim_encode_impl(data, rgba, width, height, 4, key, quality)
+}
+
+/// Extract from an RGBA carrier (4 bytes/pixel).
+pub fn dct_qim_decode_rgba(
+    rgba: &[u8], width: u32, height: u32, key: u64, quality: u8,
+) -> Option<Vec<u8>> {
+    dct_qim_decode_impl(rgba, width, height, 4, key, quality)
+}
+
+fn dct_qim_default_carrier(key: u64) -> Vec<u8> {
+    let mut rng = DctQimRng::new(key ^ 0x9E37_79B9_7F4A_7C15);
+    let n = DCT_QIM_W * DCT_QIM_H * 3;
+    let mut rgb = vec![0u8; n];
+    for b in rgb.iter_mut() {
+        // deterministic texture around mid-gray (104..152)
+        let v = 128i16 + (rng.next_u64() % 49) as i16 - 24;
+        *b = v.clamp(0, 255) as u8;
+    }
+    rgb
+}
+
+impl StegoPlugin for DctQim {
+    fn name(&self) -> &str { "dct-qim" }
+    fn extension(&self) -> &str { "rgb" }
+    fn encode(&self, data: &[u8]) -> Vec<u8> {
+        let carrier = dct_qim_default_carrier(DCT_QIM_KEY);
+        dct_qim_encode_rgb(
+            data, &carrier, DCT_QIM_W as u32, DCT_QIM_H as u32,
+            DCT_QIM_KEY, DCT_QIM_QUALITY,
+        ).unwrap_or_default()
+    }
+    fn decode(&self, carrier: &[u8]) -> Option<Vec<u8>> {
+        let w = DCT_QIM_W as u32;
+        let h = DCT_QIM_H as u32;
+        if carrier.len() == DCT_QIM_W * DCT_QIM_H * 4 {
+            dct_qim_decode_rgba(carrier, w, h, DCT_QIM_KEY, DCT_QIM_QUALITY)
+        } else {
+            dct_qim_decode_rgb(carrier, w, h, DCT_QIM_KEY, DCT_QIM_QUALITY)
+        }
     }
 }
 
@@ -747,6 +1250,7 @@ pub fn chain_from_config(config: &StegoConfig) -> StegoChain {
             "text" | "txt" | "zwc-text" => Box::new(ZeroWidthText),
             "source" | "rs" | "rs-hex" => Box::new(RsHexComment),
             "bitplane" | "bitplane6" | "bp6" => Box::new(BitPlane6),
+            "dct-qim" | "dctqim" | "qim" | "robust" | "jpeg" => Box::new(DctQim),
             "hamming" | "hamming743" | "ham" => Box::new(Hamming743),
             "golay" | "golay24" | "golay24128" => Box::new(Golay24128),
             "tweet" | "tweet280" | "twitter" => Box::new(Tweet280),
@@ -871,6 +1375,7 @@ mod tests {
             Box::new(PngLsb), Box::new(WavPhase),
             Box::new(ZeroWidthText), Box::new(RsHexComment),
             Box::new(BitPlane6),
+            Box::new(DctQim),
             Box::new(Hamming743),
             Box::new(Golay24128),
             Box::new(Tweet280),
@@ -885,6 +1390,32 @@ mod tests {
             let dec = p.decode(&enc).expect(p.name());
             assert_eq!(&dec, data, "roundtrip failed: {}", p.name());
         }
+    }
+
+    #[test]
+    fn dct_qim_roundtrip() {
+        let data = b"dct qim robust carrier test payload";
+        let p = DctQim;
+        let enc = p.encode(data);
+        assert_eq!(enc.len(), DCT_QIM_W * DCT_QIM_H * 3);
+        let dec = p.decode(&enc).expect("dct-qim decode");
+        assert_eq!(&dec, data);
+    }
+
+    #[test]
+    fn dct_qim_rgba_roundtrip() {
+        let data = b"RGBA DCT QIM payload";
+        let w = 128u32;
+        let h = 128u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for px in rgba.chunks_mut(4) {
+            px[0] = 120; px[1] = 128; px[2] = 140; px[3] = 255;
+        }
+        let key = 0x1234_5678_9ABC_DEF0;
+        let enc = dct_qim_encode_rgba(data, &rgba, w, h, key, 90).expect("encode");
+        let dec = dct_qim_decode_rgba(&enc, w, h, key, 90).expect("decode");
+        assert_eq!(&dec, data);
+        assert_eq!(enc[3], 255);
     }
 
     #[test]
