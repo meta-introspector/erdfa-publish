@@ -141,10 +141,11 @@ pub fn harmonic_slide(tenfold_idx: usize, bott_idx: usize) -> (u64, u64, u64) {
     ((t.0 + b.0) % 71, (t.1 + b.1) % 59, (t.2 + b.2) % 47)
 }
 
-/// XOR merge two DASL CIDs (preserves prefix)
+/// XOR merge two DASL CIDs (preserves prefix and type nibble)
 pub fn merge_cids(cid1: u64, cid2: u64) -> u64 {
     let prefix = DA51_PREFIX << 48;
-    prefix | ((cid1 & 0xFFFFFFFFFFFF) ^ (cid2 & 0xFFFFFFFFFFFF))
+    let type_bits = (cid1 ^ cid2) & 0x0000F00000000000;
+    prefix | type_bits | ((cid1 & 0x0FFFFFFFFFFF) ^ (cid2 & 0x0FFFFFFFFFFF))
 }
 
 // === Formatting ===
@@ -168,6 +169,16 @@ pub fn dasl_cid(data: &[u8]) -> String {
 
 /// Compute all CID representations for content
 pub fn all_cids(data: &[u8]) -> Vec<(String, String)> {
+    if data.is_empty() {
+        return vec![
+            ("dasl".into(), "0x0000000000000000".into()),
+            ("orbifold".into(), "(0,0,0)".into()),
+            ("bott".into(), "R".into()),
+            ("tenfold".into(), "A".into()),
+            ("harmonic".into(), "(0,0,0)".into()),
+            ("shard_prime".into(), "2".into()),
+        ];
+    }
     let (l, m, n) = orbifold_coords(data);
     let ncid = nested_cid(data);
     let bott_idx = (data.len() % 8) as usize;

@@ -20,6 +20,7 @@ pub enum Platform {
     TikTok,      // 2200 chars → ~545 bytes ZWC description
     Solana,      // memo instruction → ~566 bytes base58
     NftTile,     // 512×512 PNG → 196,608 bytes bitplane6
+    DctQim,      // 512×512 RGB → 1,163 bytes, survives JPEG recompression
     Website,     // effectively unlimited, cap 50KB
     Mastodon,    // 500 chars → ~120 bytes ZWC
     Bluesky,     // 300 chars → ~68 bytes ZWC
@@ -37,6 +38,7 @@ impl Platform {
             Platform::TikTok => 545,
             Platform::Solana => 566,
             Platform::NftTile => 196_000,
+            Platform::DctQim => 1_163,
             Platform::Website => 50_000,
             Platform::Mastodon => 120,
             Platform::Bluesky => 68,
@@ -54,6 +56,7 @@ impl Platform {
             Platform::TikTok => Box::new(TikTokDesc),
             Platform::Solana => Box::new(SolanaMemo),
             Platform::NftTile => Box::new(crate::stego::NftTile),
+            Platform::DctQim => Box::new(crate::stego::DctQim),
             Platform::Website => Box::new(RsHexComment),
             Platform::Mastodon => Box::new(Tweet280), // same ZWC strategy
             Platform::Bluesky => Box::new(Tweet280),
@@ -70,6 +73,7 @@ impl Platform {
             Platform::TikTok => "tiktok",
             Platform::Solana => "solana",
             Platform::NftTile => "nft",
+            Platform::DctQim => "dct-qim",
             Platform::Website => "website",
             Platform::Mastodon => "mastodon",
             Platform::Bluesky => "bluesky",
@@ -284,6 +288,7 @@ fn parse_platform(name: &str) -> Option<Platform> {
         "tiktok" => Platform::TikTok,
         "solana" | "sol" => Platform::Solana,
         "nft" | "nft-tile" => Platform::NftTile,
+        "dct-qim" | "dctqim" | "qim" | "robust" | "jpeg" => Platform::DctQim,
         "website" | "web" => Platform::Website,
         "mastodon" => Platform::Mastodon,
         "bluesky" | "bsky" => Platform::Bluesky,
@@ -371,6 +376,17 @@ mod tests {
             .add("solana", 10);
 
         let plan = DistributionPlan::encode(&data, &target, Ecc::None, AclTier::Holder);
+        let decoded = DistributionPlan::decode(&plan.shards, Ecc::None).unwrap();
+        assert_eq!(decoded, data);
+    }
+
+    #[test]
+    fn dct_qim_plan_roundtrip() {
+        let data = vec![7u8; 1000];
+        let target = DistributionTarget::new().add("dct-qim", 1);
+        let plan = DistributionPlan::encode(&data, &target, Ecc::None, AclTier::Public);
+        assert_eq!(plan.shards.len(), 1);
+        assert_eq!(plan.shards[0].platform, "dct-qim");
         let decoded = DistributionPlan::decode(&plan.shards, Ecc::None).unwrap();
         assert_eq!(decoded, data);
     }

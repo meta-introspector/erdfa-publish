@@ -14,17 +14,20 @@ readme = "README.md"
 [features]
 default = ["native"]
 ipfs = ["dep:rust-unixfs", "dep:ipld-core", "dep:multibase", "dep:dirs-next", "dep:data-encoding"]
-native = ["dep:parquet", "dep:arrow", "dep:linux-perf-data", "dep:libloading", "dep:lattice-safe-suite", "dep:clap", "dep:ureq"]
+native = ["dep:parquet", "dep:arrow", "dep:linux-perf-data", "dep:libloading", "dep:lattice-safe-suite", "dep:clap", "dep:ureq", "dep:git2"]
 cli = ["dep:clap"]
 wasm = []
 
 [dependencies]
+git2 = { version = "0.21", optional = true }
 serde_bytes = "0.11"
 log = "0.4"
 dirs-next = { version = "2", optional = true }
 data-encoding = { version = "2", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml = "0.9"
+toml = "0.8"
 sha2 = "0.10"
 hex = "0.4"
 ciborium = "0.2"
@@ -100,7 +103,7 @@ required-features = ["native"]
 
 # IPFS (from kant-pastebin)
 [dependencies.rust-unixfs]
-path = "vendor/rust-ipfs/unixfs"
+version = "0.5.0"
 optional = true
 
 [dependencies.ipld-core]
@@ -115,3 +118,12 @@ optional = true
 name = "git-index"
 path = "src/bin/git_index.rs"
 required-features = ["cli"]
+
+[[bin]]
+name = "ticket-ingest"
+path = "src/bin/ticket_ingest.rs"
+
+[[bin]]
+name = "mediawiki-fetch"
+path = "src/bin/mediawiki_fetch.rs"
+required-features = ["native"]

@@ -11,6 +11,8 @@ pub mod stego;
 pub mod distribute;
 pub mod hecke;
 pub mod maass;
+#[cfg(feature = "native")]
+pub mod plugins;
 
 // Re-export for WASM consumers
 pub use stego::{StegoPlugin, StegoChain};
@@ -50,14 +52,80 @@ pub struct Shard {
     pub component: Component,
     #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub conjugacy_class: u64,
+    #[serde(default)]
+    pub orbifold: [u64; 3],
+    #[serde(default)]
+    pub dasl_cid: u64,
+    #[serde(default)]
+    pub provenance: ShardProvenance,
+}
+
+/// Build provenance: what produced this shard.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+pub struct ShardProvenance {
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub git_commit: String,
+    #[serde(default)]
+    pub hash_cell: [u8; 3],
+    #[serde(default)]
+    pub timestamp: String,
+}
+
+impl ShardProvenance {
+    pub fn current() -> Self {
+        Self {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            git_commit: option_env!("GIT_COMMIT").unwrap_or("unknown").to_string(),
+            hash_cell: [8, 4, 3], // Borcherds default
+            timestamp: String::new(), // filled at runtime if needed
+        }
+    }
 }
 
 impl Shard {
     pub fn new(id: impl Into<String>, component: Component) -> Self {
         let id = id.into();
         let json = serde_json::to_vec(&component).unwrap_or_default();
-        let cid = format!("bafk{}", &hex::encode(Sha256::digest(&json))[..32]);
-        Self { id, cid, component, tags: Vec::new() }
+        // CID stays SHA-256 (content integrity)
+        let hash: [u8; 32] = Sha256::digest(&json).into();
+        let cid = format!("bafk{}", &hex::encode(&hash)[..32]);
+        // Monster Hash via DA51Hash trait (default or plugin)
+        let coord = da51_macros::default_hash(&json);
+        let cc = coord[0] % 194;
+        let orbifold = [coord[0], coord[1], coord[2]];
+        let len = json.len() as u64;
+        let dasl_cid = (0xDA51u64 << 48)
+            | ((len & 0xFFFF) << 32)
+            | ((coord[0] & 0xFF) << 24)
+            | ((coord[1] & 0xFF) << 16)
+            | ((coord[2] & 0xFF) << 8)
+            | ((coord[2] % 8) << 4)
+            | (coord[0] % 15);
+        Self { id, cid, component, tags: Vec::new(), conjugacy_class: cc, orbifold, dasl_cid, provenance: ShardProvenance::current() }
+    }
+
+    /// Create shard with a specific hash plugin.
+    pub fn new_with_hash(id: impl Into<String>, component: Component, hasher: &dyn da51_macros::DA51Hash) -> Self {
+        let id = id.into();
+        let json = serde_json::to_vec(&component).unwrap_or_default();
+        let hash: [u8; 32] = Sha256::digest(&json).into();
+        let cid = format!("bafk{}", &hex::encode(&hash)[..32]);
+        let coord = hasher.hash(&json);
+        let cc = coord[0] % 194;
+        let orbifold = [coord[0], coord[1], coord[2]];
+        let len = json.len() as u64;
+        let dasl_cid = (0xDA51u64 << 48)
+            | ((len & 0xFFFF) << 32)
+            | ((coord[0] & 0xFF) << 24)
+            | ((coord[1] & 0xFF) << 16)
+            | ((coord[2] & 0xFF) << 8)
+            | ((coord[2] % 8) << 4)
+            | (coord[0] % 15);
+        Self { id, cid, component, tags: Vec::new(), conjugacy_class: cc, orbifold, dasl_cid, provenance: ShardProvenance::current() }
     }
 
     pub fn with_tags(mut self, tags: Vec<String>) -> Self {
@@ -301,4 +369,6 @@ mod tests {
 pub mod ipfs;
 pub mod dasl;
 pub mod sheaf;
+pub mod seal;
 pub mod federation;
+pub mod da51_macros;
